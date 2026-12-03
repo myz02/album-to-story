@@ -1,0 +1,21 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+android {
+    namespace 'com.albumtostory.android'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.albumtostory.android'
+        minSdk 26
+        targetSdk 35
+        versionCode 6
+        versionName '0.3.3'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

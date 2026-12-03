@@ -1,0 +1,17 @@
+.gradle/
+.idea/
+build/
+local.properties
+*.iml
+.publish-log/
+backend/data/
+.env
+.env.*
+service.env
+*.apk
+*.jks
+*.keystore
+*.pem
+*.key
+*.pyc
+__pycache__/
