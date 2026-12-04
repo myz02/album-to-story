@@ -125,12 +125,39 @@ final class AutoAlbum {
     }
 
     private static SharedPreferences drafts(Context context) { return context.getSharedPreferences("story-drafts", Context.MODE_PRIVATE); }
-    private static String key(Context context, Event event) {
-        return StorySettings.get(context).getString("address", "") + "|" + event.id;
+    private static String key(Context context, String eventId) {
+        return StorySettings.get(context).getString("address", "") + "|" + eventId;
     }
     static JSONObject saved(Context context, Event event) {
-        try { return new JSONObject(drafts(context).getString(key(context, event), "{}")); }
+        return saved(context, key(context, event.id));
+    }
+    private static JSONObject saved(Context context, String key) {
+        try { return new JSONObject(drafts(context).getString(key, "{}")); }
         catch (Exception bad) { return new JSONObject(); }
+    }
+    static synchronized JSONObject uploadOnce(Context context, StoryApi api, String eventId, Uri uri) throws Exception {
+        if (eventId == null) return api.upload(context, uri);
+        String key = key(context, eventId);
+        JSONObject state = saved(context, key);
+        JSONObject uploads = state.optJSONObject("uploaded");
+        if (uploads == null) { uploads = new JSONObject(); state.put("uploaded", uploads); }
+        String source = uri.toString();
+        JSONObject entry = uploads.optJSONObject(source);
+        if (entry != null) return entry;
+        entry = api.upload(context, uri);
+        uploads.put(source, entry);
+        drafts(context).edit().putString(key, state.toString()).apply();
+        return entry;
+    }
+    private static synchronized void saveDraft(Context context, String eventId, JSONObject fields) throws Exception {
+        String key = key(context, eventId);
+        JSONObject state = saved(context, key);
+        java.util.Iterator<String> names = fields.keys();
+        while (names.hasNext()) {
+            String name = names.next();
+            if (!"uploaded".equals(name)) state.put(name, fields.get(name));
+        }
+        drafts(context).edit().putString(key, state.toString()).apply();
     }
     private static String city(Context c, Event e) {
         if (!Geocoder.isPresent() || e.point == null) return "";
@@ -164,19 +191,11 @@ final class AutoAlbum {
     }
 
     private static void prepareOne(Context c, StoryApi api, Event event, JSONObject state, boolean vision) throws Exception {
-        JSONObject attached = state.optJSONObject("uploaded");
-        if (attached == null) { attached = new JSONObject(); state.put("uploaded", attached); }
         JSONArray photos = new JSONArray();
         JSONArray media = new JSONArray();
         for (Asset asset : event.picks) {
             if (Thread.currentThread().isInterrupted() || !StorySettings.get(c).getBoolean("autoCloud", false) || !hasAccess(c)) return;
-            String uri = asset.uri.toString();
-            JSONObject entry = attached.optJSONObject(uri);
-            if (entry == null) {
-                entry = api.upload(c, asset.uri);
-                attached.put(uri, entry);
-                drafts(c).edit().putString(key(c, event), state.toString()).apply();
-            }
+            JSONObject entry = uploadOnce(c, api, event.id, asset.uri);
             String id = entry.getString("id");
             media.put(id);
             if (!asset.video && photos.length() < 4) photos.put(id);
@@ -198,6 +217,6 @@ final class AutoAlbum {
         JSONObject saved = api.post("/drafts", new JSONObject().put("title", title).put("text", caption).put("mediaIds", media));
         state.put("draftId", saved.getString("id")).put("title", title).put("caption", caption)
             .put("recognized", recognized).put("city", location);
-        drafts(c).edit().putString(key(c, event), state.toString()).apply();
+        saveDraft(c, event.id, state);
     }
 }

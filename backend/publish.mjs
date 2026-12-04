@@ -80,7 +80,8 @@ async function sendInstagram(draft, items) {
   const account = requireEnv('INSTAGRAM_ACCOUNT_ID');
   const version = requireEnv('INSTAGRAM_GRAPH_VERSION');
   if (!/^\d+$/.test(account) || !/^v\d+\.\d+$/.test(version)) throw Error('Invalid Instagram account or version');
-  const api = 'https://graph.instagram.com/' + version;
+  const host = env.INSTAGRAM_UNIFIED_LOGIN === '1' ? 'graph.facebook.com' : 'graph.instagram.com';
+  const api = `https://${host}/${version}`;
   const urls = JSON.parse(requireEnv('INSTAGRAM_IMAGE_URLS_JSON'));
   if (!Array.isArray(urls) || urls.length !== items.length) throw Error('Provide one staged HTTPS URL per photo');
   const stagedOrigin = new URL(requireEnv('INSTAGRAM_STAGING_ORIGIN')).origin;

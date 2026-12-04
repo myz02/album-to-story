@@ -37,4 +37,12 @@ node publish.mjs x DRAFT_ID
 
 在服务环境文件配置 `INSTAGRAM_CLIENT_ID` / `INSTAGRAM_CLIENT_SECRET`、`X_CLIENT_ID` / `X_CLIENT_SECRET`、`YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET`。按需启用其中一组，Instagram 还要设置 `INSTAGRAM_GRAPH_VERSION`。不要把客户端密钥或 OAuth 令牌打包进 APK。
 
+对 Instagram 统一登录，另设 `INSTAGRAM_UNIFIED_CONFIG_ID`，并把 Meta 应用编号和应用密钥填入上述 Instagram 客户端字段。OAuth 授权时选择一个 Instagram 专业账号。
+
 App 提交草稿后，服务按平台发起后台任务。Instagram 的签名图片地址仅在用户确认发布后生成，30 分钟过期。YouTube 项目需自行配置 Data API 和 OAuth 授权范围。账号未配置时，App 会显示「后台待配置」。
+
+## 上传后用 GPT 自动发布
+
+这条流程要求用户在 App 中确认本次素材和目标平台。服务复用私有素材库，把一至四张去除元数据的照片副本交给 OpenAI Responses API。YouTube 仍发布所选的一段 MP4，文案根据同组照片生成。服务以任务编号去重。平台返回结果不明确时，任务显示待核对。
+
+从 OpenAI API 支持的地区运行调用服务，在服务私有环境中配置 `OPENAI_API_KEY`。可用 `OPENAI_CAPTION_MODEL` 指定支持图片输入和结构化输出的模型，默认为 `gpt-4.1-mini`。平台开发者应用、HTTPS 回调、账号授权和发布进程也需要配置。

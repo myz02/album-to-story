@@ -146,7 +146,7 @@ public final class MainActivity extends Activity {
         blurb.setMaxLines(3);
         blurb.setEllipsize(android.text.TextUtils.TruncateAt.END);
         cell.addView(blurb);
-        cell.addView(StoryUi.button(this, "查看并审批", true, () -> {
+        cell.addView(StoryUi.button(this, "打开合集", true, () -> {
             ArrayList<android.net.Uri> media = new ArrayList<>();
             for (AutoAlbum.Asset item : event.picks()) media.add(item.uri());
             Intent next = new Intent(this, CloudActivity.class).putParcelableArrayListExtra("media", media)

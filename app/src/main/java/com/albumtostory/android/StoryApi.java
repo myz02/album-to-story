@@ -19,6 +19,10 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 
 final class StoryApi {
+    static final class HttpFailure extends IOException {
+        final int status;
+        HttpFailure(int status, String message) { super(message); this.status = status; }
+    }
     private final URI origin;
     private final String token;
 
@@ -95,7 +99,11 @@ final class StoryApi {
     }
 
     private JSONObject request(String path, String type, int size, InputStream input) throws Exception {
-        HttpURLConnection conn = connect(path, "/places/nearby".equals(path) ? 9_000 : 110_000);
+        int readTimeout = switch (path) {
+            case "/places/nearby", "/updates/latest", "/oauth/status" -> 9_000;
+            default -> 110_000;
+        };
+        HttpURLConnection conn = connect(path, readTimeout);
         conn.setRequestProperty("Accept", "application/json");
         try {
             if (input != null) {
@@ -114,7 +122,7 @@ final class StoryApi {
                 JSONObject value;
                 try { value = new JSONObject(new String(output.toByteArray(), StandardCharsets.UTF_8)); }
                 catch (Exception error) { throw new IOException("服务器返回 HTTP " + status); }
-                if (!ok) throw new IOException(value.optString("error", "服务器返回 HTTP " + status));
+                if (!ok) throw new HttpFailure(status, value.optString("error", "服务器返回 HTTP " + status));
                 return value;
             }
         } finally { conn.disconnect(); }

@@ -1,6 +1,6 @@
 import {createServer} from 'node:http';
 import {createReadStream, createWriteStream} from 'node:fs';
-import {mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
+import {link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
 import {createHash, createHmac, randomUUID, timingSafeEqual} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {pipeline} from 'node:stream/promises';
@@ -10,6 +10,7 @@ import {join, resolve} from 'node:path';
 import {recognizePhotos, visionEnabled} from './vision.mjs';
 import {openSocialAuth, publicOrigin} from './oauth.mjs';
 import {findAttraction, placesConfigured} from './places.mjs';
+import {gptConfigured, writeCaption} from './gpt.mjs';
 
 const run = promisify(execFile);
 const token = process.env.ALBUM_STORY_TOKEN;
@@ -21,7 +22,8 @@ const mediaRoot = join(root, 'media');
 const draftRoot = join(root, 'drafts');
 const jobRoot = join(root, 'jobs');
 const updateRoot = join(root, 'updates');
-await Promise.all([mediaRoot, draftRoot, jobRoot].map(dir => mkdir(dir, {recursive:true, mode:0o700})));
+const autoRoot = join(root, 'auto-publish');
+await Promise.all([mediaRoot, draftRoot, jobRoot, autoRoot].map(dir => mkdir(dir, {recursive:true, mode:0o700})));
 const social = await openSocialAuth(root);
 const maintainSocial = () => social.maintain().catch(() => console.error('Instagram token maintenance did not complete'));
 void maintainSocial();
@@ -122,8 +124,7 @@ async function upload(req) {
   }
 }
 
-async function draft(req) {
-  const input = await body(req);
+async function draft(input) {
   const assets = await getMedia(input.mediaIds, 30);
   const text = typeof input.text === 'string' ? input.text.trim() : '';
   const title = typeof input.title === 'string' ? input.title.trim() : '';
@@ -158,7 +159,7 @@ async function cleanResponse(res, item, attachment) {
     'Content-Length':item.cleanSize, ...(attachment ? {'Content-Disposition':'attachment'} : {})});
   return pipeline(createReadStream(join(mediaRoot, item.id, item.cleanName)), res);
 }
-async function queuePublish(platform, input) {
+async function queuePublish(platform, input, expectedConnection = null) {
   if (input.confirm !== true) bad(400, '请先确认发布内容和目标平台。');
   const wrapper = process.env.ALBUM_STORY_PUBLISHER;
   if (!wrapper) bad(503, '发布进程还没配置。');
@@ -174,12 +175,15 @@ async function queuePublish(platform, input) {
     args.push('--privacy=' + input.privacy, input.madeForKids ? '--made-for-kids' : '--not-for-kids');
   } else if (assets.some(asset => asset.kind !== 'photo')) bad(400, '该平台的试用版本仅发布照片。');
   const access = await social.access(platform);
+  if (expectedConnection && access.connectionId !== expectedConnection) bad(409, '授权账号已变更，请重新确认发布。');
   const env = {...process.env, ALBUM_STORY_TOKEN:token};
+  delete env.OPENAI_API_KEY;
   const accessName = {x:'X_ACCESS_TOKEN', instagram:'INSTAGRAM_ACCESS_TOKEN', youtube:'YOUTUBE_ACCESS_TOKEN'}[platform];
   env[accessName] = access.access;
   if (platform === 'instagram') {
     if (!publicOrigin || !access.account) bad(503, 'Instagram 需要 HTTPS 素材地址和专业账号。');
     env.INSTAGRAM_ACCOUNT_ID = access.account;
+    env.INSTAGRAM_UNIFIED_LOGIN = access.configId ? '1' : '0';
     env.INSTAGRAM_STAGING_ORIGIN = publicOrigin;
     const expires = Math.floor(Date.now() / 1000) + signerTtl;
     env.INSTAGRAM_IMAGE_URLS_JSON = JSON.stringify(assets.map(({id}) =>
@@ -214,6 +218,106 @@ async function queuePublish(platform, input) {
   return info;
 }
 
+async function readPublish(platform, draftId) {
+  const file = join(jobRoot, platform + '-' + draftId + '.json');
+  try {
+    const info = JSON.parse(await readFile(file, 'utf8'));
+    if (info.status === 'running' && !runningJobs.has(file)) info.status = 'needs_check';
+    return info;
+  } catch (err) { if (err.code === 'ENOENT') return null; throw err; }
+}
+
+async function autoRecord(file, value, create = false) {
+  const temp = file + '.' + randomUUID() + '.part';
+  try {
+    await writeFile(temp, JSON.stringify(value), {mode:0o600, flag:'wx'});
+    if (create) await link(temp, file);
+    else await rename(temp, file);
+  } finally { await rm(temp, {force:true}); }
+}
+
+function autoPath(id) {
+  if (typeof id !== 'string' || !uuid.test(id)) bad(400, '任务编号无效。');
+  return join(autoRoot, id + '.json');
+}
+async function autoRead(file) {
+  try { return JSON.parse(await readFile(file, 'utf8')); }
+  catch (err) { if (err.code === 'ENOENT') return null; throw err; }
+}
+async function autoStatus(job) {
+  const published = job.draftId && await readPublish(job.platform, job.draftId);
+  return {status:published?.status ?? job.status, id:job.id, platform:job.platform,
+    ...(published?.id ? {publishedId:published.id} : {}), ...(job.error ? {error:job.error} : {})};
+}
+async function enqueueAuto(input) {
+  const file = autoPath(input.id);
+  if (input.confirm !== true || !platforms.test(input.platform ?? '')) bad(400, '请先确认 GPT 处理和自动发布的平台。');
+  const options = {platform:input.platform, mediaIds:input.mediaIds};
+  if (input.platform === 'youtube') {
+    if (!['private','unlisted','public'].includes(input.privacy) || typeof input.madeForKids !== 'boolean')
+      bad(400, '请确认 YouTube 可见范围和受众。');
+    Object.assign(options, {privacy:input.privacy, madeForKids:input.madeForKids});
+  }
+  const existing = await autoRead(file);
+  if (existing) {
+    if (JSON.stringify(existing.options) !== JSON.stringify(options)) bad(409, '该任务已绑定其他素材或发布设置。');
+    return autoStatus(existing);
+  }
+  if (!gptConfigured) bad(503, '素材库尚未配置 GPT。');
+  if (!process.env.ALBUM_STORY_PUBLISHER) bad(503, '发布进程还没配置。');
+  const assets = await getMedia(input.mediaIds, 5);
+  const photos = assets.filter(item => item.kind === 'photo');
+  const videos = assets.filter(item => item.kind === 'video');
+  if (photos.length < 1 || photos.length > 4 ||
+      (input.platform === 'youtube' && videos.length !== 1)) bad(400, '需要一至四张照片。YouTube 还需要一段视频。');
+  const access = await social.access(input.platform);
+  if (input.platform === 'instagram' && (!publicOrigin || !access.account)) bad(503, 'Instagram 需要 HTTPS 素材地址和专业账号。');
+  const job = {id:input.id, platform:input.platform, options, status:'queued', connectionId:access.connectionId,
+    photos:photos.map(item => item.id), publishIds:(input.platform === 'youtube' ? videos : photos).map(item => item.id)};
+  try { await autoRecord(file, job, true); }
+  catch (err) { if (err.code === 'EEXIST') return enqueueAuto(input); throw err; }
+  void runAutoJobs();
+  return autoStatus(job);
+}
+
+let autoBusy = false;
+async function runAutoJobs() {
+  if (!gptConfigured || autoBusy) return;
+  autoBusy = true;
+  try {
+    for (const name of await readdir(autoRoot)) {
+      if (!name.endsWith('.json')) continue;
+      const file = join(autoRoot, name);
+      const job = await autoRead(file);
+      if (!job || !['queued','ready'].includes(job.status)) continue;
+      try {
+        if (!job.draftId) {
+          const photos = await getMedia(job.photos, 4);
+          const caption = await writeCaption(photos.map(item => join(mediaRoot, item.id, item.cleanName)), job.platform);
+          const saved = await draft({...caption, mediaIds:job.publishIds});
+          job.draftId = saved.id;
+          job.status = 'ready';
+          await autoRecord(file, job);
+        }
+        if (!await readPublish(job.platform, job.draftId)) {
+          if (runningJobs.size) break;
+          await queuePublish(job.platform, {...job.options, draftId:job.draftId, confirm:true}, job.connectionId);
+        }
+        job.status = 'submitted';
+        await autoRecord(file, job);
+      } catch (err) {
+        if (err.status === 429) break;
+        if (job.draftId && await readPublish(job.platform, job.draftId)) continue;
+        job.status = 'failed';
+        job.error = err.status ? err.message : '生成文案或提交发布失败。';
+        await autoRecord(file, job);
+      }
+    }
+  } catch (err) { console.error('Auto publish worker failed:', err.code ?? err.name); }
+  finally { autoBusy = false; }
+}
+setInterval(() => void runAutoJobs(), 4000).unref();
+
 const server = createServer(async (req, res) => {
   res.setHeader('Cache-Control','no-store');
   res.setHeader('X-Content-Type-Options','nosniff');
@@ -246,6 +350,13 @@ const server = createServer(async (req, res) => {
       return await cleanResponse(res, item, false);
     }
     if (!authorized(req)) return json(res, 401, {error:'需要访问密钥。'});
+    if (req.method === 'POST' && path === '/auto-publish') return json(res, 202, await enqueueAuto(await body(req)));
+    if (req.method === 'GET' && path.startsWith('/auto-publish/')) {
+      const job = await autoRead(autoPath(path.slice('/auto-publish/'.length)));
+      if (!job) bad(404, '还没有自动发布任务。');
+      return json(res, 200, await autoStatus(job));
+    }
+    if (req.method === 'GET' && path === '/auto-publish') return json(res, 200, {gptConfigured});
     if (req.method === 'GET' && path === '/updates/latest')
       return json(res, 200, (await currentUpdate()).metadata);
     if (req.method === 'GET' && path === '/updates/apk') {
@@ -272,16 +383,13 @@ const server = createServer(async (req, res) => {
     if (publish && platforms.test(publish[1])) {
       if (req.method === 'POST' && !publish[2]) return json(res, 202, await queuePublish(publish[1], await body(req)));
       if (req.method === 'GET' && uuid.test(publish[2] ?? '')) {
-        const file = join(jobRoot, publish[1] + '-' + publish[2] + '.json');
-        try {
-          const info = JSON.parse(await readFile(file, 'utf8'));
-          if (info.status === 'running' && !runningJobs.has(file)) info.status = 'needs_check';
-          return json(res, 200, info);
-        } catch (err) { if (err.code === 'ENOENT') bad(404, '还没有发布任务。'); throw err; }
+        const info = await readPublish(publish[1], publish[2]);
+        if (!info) bad(404, '还没有发布任务。');
+        return json(res, 200, info);
       }
     }
     if (req.method === 'POST' && path === '/media') return json(res, 201, await upload(req));
-    if (req.method === 'POST' && path === '/drafts') return json(res, 201, await draft(req));
+    if (req.method === 'POST' && path === '/drafts') return json(res, 201, await draft(await body(req)));
     if (req.method === 'POST' && path === '/vision') {
       if (recognizing) bad(429, '已有识别任务正在运行。');
       recognizing = true;

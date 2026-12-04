@@ -35,14 +35,25 @@ function config(platform) {
   const id = env[prefix + '_CLIENT_ID'];
   const secret = env[prefix + '_CLIENT_SECRET'];
   if (!id || !secret || (platform === 'instagram' && !env.INSTAGRAM_GRAPH_VERSION)) return null;
-  return {...provider, id, secret, redirect:publicOrigin + '/oauth/' + platform + '/callback'};
+  const redirect = publicOrigin + '/oauth/' + platform + '/callback';
+  const configId = platform === 'instagram' ? env.INSTAGRAM_UNIFIED_CONFIG_ID : null;
+  if (configId) {
+    const version = env.INSTAGRAM_GRAPH_VERSION;
+    if (!/^\d+$/.test(configId) || !/^v\d+\.\d+$/.test(version)) return null;
+    return {id, secret, redirect, configId, auth:'https://www.facebook.com/dialog/oauth',
+      endpoint:`https://graph.facebook.com/${version}/oauth/access_token`};
+  }
+  return {...provider, id, secret, redirect};
 }
+const hasExpired = (record, buffer = 0) =>
+  !(record.configId && record.expires === null) && record.expires <= Date.now() + buffer;
 function oauthError(status, message) { return Object.assign(new Error(message), {status}); }
 function exchange(payload) {
   return new Promise((resolve, reject) => {
     // The file is written by the host setup and contains only local proxy settings.
     (env.ALBUM_STORY_PROXY_ENV ? readFile(env.ALBUM_STORY_PROXY_ENV, 'utf8') : Promise.resolve('')).then(raw => {
       const childEnv = {...env};
+      delete childEnv.OPENAI_API_KEY;
       for (const line of raw.split(/\r?\n/)) {
         const match = /^(HTTPS_PROXY|HTTP_PROXY|NO_PROXY|NODE_USE_ENV_PROXY)=([^\r\n]*)$/.exec(line);
         if (match) childEnv[match[1]] = match[2];
@@ -69,6 +80,7 @@ export async function openSocialAuth(dataRoot) {
   await mkdir(directory, {recursive:true, mode:0o700});
   const pending = new Map();
   const tokenPath = platform => join(directory, platform + '.json');
+  const connectionId = record => record.connectionId ?? createHash('sha256').update(record.access).digest('hex');
   const load = async platform => {
     try { return JSON.parse(await readFile(tokenPath(platform), 'utf8')); }
     catch (error) { if (error.code === 'ENOENT') return null; throw error; }
@@ -77,8 +89,11 @@ export async function openSocialAuth(dataRoot) {
     const result = {
       access:response.access_token, refresh:response.refresh_token ?? previous.refresh ?? null,
       account:response.user_id ? String(response.user_id) : previous.account ?? null,
-      expires:Date.now() + 1000 * (Number(response.expires_in) || 3600),
+      expires:response.configId && !Number(response.expires_in) ? null :
+        Date.now() + 1000 * (Number(response.expires_in) || 3600),
+      ...(response.configId ? {configId:response.configId, business:response.business} : {}),
       issued:Date.now(),
+      connectionId:previous.access ? connectionId(previous) : randomBytes(32).toString('hex'),
     };
     const temp = tokenPath(platform) + '.' + randomBytes(8).toString('hex');
     await writeFile(temp, JSON.stringify(result), {mode:0o600, flag:'wx'});
@@ -110,8 +125,10 @@ export async function openSocialAuth(dataRoot) {
     async status() {
       return Object.fromEntries(await Promise.all(Object.keys(providers).map(async platform => {
         const token = await load(platform);
-        return [platform, {configured:!!config(platform),
-          connected:!!token && (token.expires > Date.now() || Boolean(token.refresh))}];
+        const cfg = config(platform);
+        return [platform, {configured:!!cfg,
+          connected:!!cfg && !!token && token.configId === cfg.configId &&
+            (!hasExpired(token) || Boolean(token.refresh))}];
       })));
     },
     start(platform) {
@@ -124,9 +141,11 @@ export async function openSocialAuth(dataRoot) {
       pending.set(state, {platform, verifier, at:Date.now()});
       const url = new URL(cfg.auth);
       url.search = new URLSearchParams({client_id:cfg.id, response_type:'code', redirect_uri:cfg.redirect,
-        scope:cfg.scopes, state, ...(platform === 'instagram' ? {enable_fb_login:'0', force_authentication:'1'} : {
+        state, ...(cfg.configId ? {config_id:cfg.configId, prompt:'login', override_default_response_type:'true'} : {
+          scope:cfg.scopes, ...(platform === 'instagram' ? {enable_fb_login:'0', force_authentication:'1'} : {
           code_challenge_method:'S256', code_challenge:createHash('sha256').update(verifier).digest('base64url'),
-        }), ...(platform === 'youtube' ? {access_type:'offline', prompt:'consent'} : {}),
+          }), ...(platform === 'youtube' ? {access_type:'offline', prompt:'consent'} : {}),
+        }),
       });
       return url.href;
     },
@@ -140,8 +159,11 @@ export async function openSocialAuth(dataRoot) {
       }
       pending.delete(state);
       if (!code || params.has('error')) throw oauthError(400, '未获得平台授权。');
-      const result = await tokenRequest(platform, cfg, {grant_type:'authorization_code', code,
-        redirect_uri:cfg.redirect, ...(platform === 'instagram' ? {} : {code_verifier:known.verifier})});
+      const result = cfg.configId
+        ? await exchange({platform, endpoint:cfg.endpoint, configId:cfg.configId, method:'GET',
+            params:{client_id:cfg.id, client_secret:cfg.secret, code, redirect_uri:cfg.redirect}})
+        : await tokenRequest(platform, cfg, {grant_type:'authorization_code', code,
+            redirect_uri:cfg.redirect, ...(platform === 'instagram' ? {} : {code_verifier:known.verifier})});
       await store(platform, result);
     },
     async disconnect(platform) {
@@ -151,22 +173,22 @@ export async function openSocialAuth(dataRoot) {
     async access(platform) {
       const cfg = config(platform);
       const previous = await load(platform);
-      if (!cfg || !previous) throw oauthError(409, '请先授权此平台。');
+      if (!cfg || !previous || previous.configId !== cfg.configId) throw oauthError(409, '请先授权此平台。');
       if (platform === 'instagram') {
-        if (previous.expires <= Date.now() + 45_000) throw oauthError(409, '授权已过期，请重新授权。');
-        if (previous.expires - Date.now() < 7 * 86_400_000 &&
+        if (hasExpired(previous, 45_000)) throw oauthError(409, '授权已过期，请重新授权。');
+        if (!cfg.configId && previous.expires - Date.now() < 7 * 86_400_000 &&
             Date.now() - (previous.issued || 0) >= 86_400_000) {
           try { return await refreshToken(platform, cfg, previous); } catch { }
         }
-        return previous;
+        return {...previous, connectionId:connectionId(previous)};
       }
-      if (previous.expires > Date.now() + 45_000) return previous;
+      if (previous.expires > Date.now() + 45_000) return {...previous, connectionId:connectionId(previous)};
       if (!previous.refresh) throw oauthError(409, '授权已过期，请重新授权。');
       return refreshToken(platform, cfg, previous);
     },
     async maintain() {
       const cfg = config('instagram');
-      if (!cfg) return;
+      if (!cfg || cfg.configId) return;
       const previous = await load('instagram');
       if (previous?.expires > Date.now() && previous.expires - Date.now() < 7 * 86_400_000 &&
           Date.now() - (previous.issued || 0) >= 86_400_000) {

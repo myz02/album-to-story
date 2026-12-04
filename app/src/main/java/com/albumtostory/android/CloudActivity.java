@@ -28,6 +28,7 @@ public final class CloudActivity extends Activity {
     private static final String[] PRIVACY = {"private", "unlisted", "public"};
     private static final int INSTALL_PERMISSION = 420;
     private final ExecutorService tasks = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateTasks = Executors.newSingleThreadExecutor();
     private final Map<Uri, JSONObject> uploaded = new LinkedHashMap<>();
     private ArrayList<Uri> chosen;
     private EditText address, secret, title, text;
@@ -39,6 +40,8 @@ public final class CloudActivity extends Activity {
     private boolean settingsPage;
     private String eventId;
     private AppUpdate.Release pendingUpdate;
+    private boolean openingUploadStarted, updating;
+    private LinearLayout connection;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -59,15 +62,18 @@ public final class CloudActivity extends Activity {
         status = label(api == null ? "尚未连接私有素材库。" : "素材库已连接。", 14);
         content.addView(status);
 
-        LinearLayout connection = StoryUi.column(this);
+        connection = StoryUi.column(this);
         content.addView(connection);
-        connection.addView(label("首次配对", 19));
-        address = field("https://你的素材库地址", false);
-        address.setText(StorySettings.get(this).getString("address", ""));
+        connection.addView(label("首次连接云端", 19));
+        address = field("华为云 HTTPS 地址", false);
+        String savedAddress = StorySettings.get(this).getString("address", "");
+        address.setText(DefaultCloud.ADDRESS.isEmpty() ? savedAddress : DefaultCloud.ADDRESS);
         secret = field("素材库访问密钥", false);
         secret.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         secret.setSaveEnabled(false);
-        connection.addView(address);
+        if (DefaultCloud.ADDRESS.isEmpty() || (!savedAddress.isEmpty() && !savedAddress.equals(DefaultCloud.ADDRESS))) {
+            connection.addView(address);
+        }
         connection.addView(secret);
         connection.addView(button("连接一次", () -> connect(connection)));
         if (api != null || !settingsPage) connection.setVisibility(android.view.View.GONE);
@@ -78,8 +84,7 @@ public final class CloudActivity extends Activity {
             if (api != null) refreshAccounts();
             return;
         }
-        if (api == null) content.addView(button("前往首次配对", () ->
-            startActivity(new Intent(this, CloudActivity.class).putExtra("settings", true))));
+        if (api == null) content.addView(button("连接华为云后自动上传", this::openSettings));
 
         content.addView(label("本次分享素材", 19));
         inventory = label("本次选中 " + chosen.size() + " 项。请为本次发布选同一类素材。", 14);
@@ -99,7 +104,6 @@ public final class CloudActivity extends Activity {
         restoreDraft();
         if (!chosen.isEmpty() && uploaded.size() == chosen.size()) {
             inventory.setText("已自动选好 " + uploaded.size() + " 项。图文平台用照片，YouTube 用视频。");
-            manual.setVisibility(android.view.View.GONE);
         } else inventory.setText("已自动选好 " + chosen.size() + " 项。");
 
         content.addView(label("发布到", 19));
@@ -119,7 +123,9 @@ public final class CloudActivity extends Activity {
         });
         visibility.setVisibility(android.view.View.GONE);
         audience.setVisibility(android.view.View.GONE);
-        content.addView(StoryUi.button(this, "预览并确认发布", true, this::reviewPublish));
+        content.addView(StoryUi.button(this, "上传并自动发布", true, this::confirmAutoPublish));
+        content.addView(button("查看自动发布进度", this::checkAutoPublish));
+        content.addView(button("预览并确认发布", this::reviewPublish));
         content.addView(button("查看最近发布结果", this::publishStatus));
     }
 
@@ -190,8 +196,18 @@ public final class CloudActivity extends Activity {
     }
 
     private void checkUpdate() {
-        if (!connected()) return;
-        perform("正在检查更新…", () -> api.get("/updates/latest"), value -> {
+        if (api == null) {
+            new AlertDialog.Builder(this).setTitle("还未连接华为云")
+                .setMessage("相册日记从华为云获取新版。首次连接后，检查更新和上传合集都会使用这条连接。")
+                .setNegativeButton("取消", null).setPositiveButton("连接华为云", (d,w) -> {
+                    connection.setVisibility(android.view.View.VISIBLE);
+                    if (DefaultCloud.ADDRESS.isEmpty()) address.requestFocus();
+                    else secret.requestFocus();
+                }).show();
+            return;
+        }
+        StoryApi source = api;
+        performUpdate("正在向华为云检查更新…", () -> source.get("/updates/latest"), value -> {
             AppUpdate.Release release = AppUpdate.Release.read(value);
             if (release.code() <= AppUpdate.version(AppUpdate.installed(this, 0))) {
                 status.setText("已是最新版本。");
@@ -199,20 +215,47 @@ public final class CloudActivity extends Activity {
                 return;
             }
             status.setText("发现新版本 " + release.name() + "。");
-            new AlertDialog.Builder(this).setTitle("更新到 " + release.name())
-                .setMessage("下载完成后，由安卓系统确认安装。")
-                .setNegativeButton("稍后", null)
-                .setPositiveButton("下载更新", (d, w) -> requestInstall(release)).show();
+            downloadUpdate(release);
         });
+    }
+    private void performUpdate(String progress, Call operation, Result done) {
+        if (updating) return;
+        updating = true;
+        AlertDialog dialog = new AlertDialog.Builder(this).setMessage(progress).setCancelable(false).show();
+        updateTasks.execute(() -> {
+            try {
+                JSONObject result = operation.run();
+                runOnUiThread(() -> {
+                    dialog.dismiss();
+                    if (isDestroyed()) return;
+                    updating = false;
+                    try { done.accept(result); }
+                    catch (Exception failure) { showUpdateError(failure); }
+                });
+            } catch (Exception failure) {
+                runOnUiThread(() -> {
+                    dialog.dismiss();
+                    if (isDestroyed()) return;
+                    updating = false;
+                    showUpdateError(failure);
+                });
+            }
+        });
+    }
+    private void showUpdateError(Exception failure) {
+        String message = failure.getMessage();
+        if (message == null || !message.matches("(?s).*[\u4e00-\u9fff].*"))
+            message = "无法访问华为云。请检查网络和已连接的 HTTPS 地址。";
+        new AlertDialog.Builder(this).setTitle("暂时无法更新").setMessage(message).setPositiveButton("好", null).show();
     }
 
     private void requestInstall(AppUpdate.Release release) {
         if (getPackageManager().canRequestPackageInstalls()) {
-            downloadUpdate(release);
+            AppUpdate.install(this);
             return;
         }
         new AlertDialog.Builder(this).setTitle("允许安装更新")
-            .setMessage("请在安卓设置里允许「相册日记」安装应用。返回后将继续下载。")
+            .setMessage("新版已下载。请允许「相册日记」安装应用，返回后确认安装。")
             .setNegativeButton("取消", null)
             .setPositiveButton("打开设置", (d, w) -> {
                 pendingUpdate = release;
@@ -231,18 +274,20 @@ public final class CloudActivity extends Activity {
         if (request != INSTALL_PERMISSION || pendingUpdate == null) return;
         AppUpdate.Release release = pendingUpdate;
         pendingUpdate = null;
-        if (getPackageManager().canRequestPackageInstalls()) downloadUpdate(release);
-        else status.setText("更新已取消。");
+        if (!getPackageManager().canRequestPackageInstalls()) { status.setText("安装已取消。"); return; }
+        if (!AppUpdate.file(this).isFile()) { downloadUpdate(release); return; }
+        try { AppUpdate.install(this); }
+        catch (Exception failure) { showUpdateError(failure); }
     }
 
     private void downloadUpdate(AppUpdate.Release release) {
         StoryApi source = api;
-        perform("正在下载并校验安装包…", () -> {
+        performUpdate("正在从华为云下载安装包…", () -> {
             AppUpdate.download(getApplicationContext(), source, release);
             return new JSONObject();
         }, ignored -> {
             status.setText("新版已下载，请确认安装。");
-            AppUpdate.install(this);
+            requestInstall(release);
         });
     }
 
@@ -370,8 +415,7 @@ public final class CloudActivity extends Activity {
         if (!connected()) return;
         perform("正在获取平台授权页面…", () -> api.post("/oauth/" + IDS[index] + "/start", new JSONObject()), result -> {
             Uri uri = Uri.parse(result.getString("url"));
-            String expected = new String[]{"www.instagram.com", "x.com", "accounts.google.com"}[index];
-            if (!"https".equals(uri.getScheme()) || !expected.equals(uri.getHost())) {
+            if (!isPlatformAuthorizationUri(IDS[index], uri)) {
                 status.setText("平台授权地址无效。");
                 return;
             }
@@ -380,11 +424,28 @@ public final class CloudActivity extends Activity {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
         });
     }
+    private static boolean isPlatformAuthorizationUri(String platform, Uri uri) {
+        if (!"https".equals(uri.getScheme())) return false;
+        String authority = uri.getEncodedAuthority();
+        return switch (platform) {
+            case "instagram" -> "www.instagram.com".equals(authority)
+                    || ("www.facebook.com".equals(authority) && "/dialog/oauth".equals(uri.getEncodedPath()));
+            case "x" -> "x.com".equals(authority);
+            case "youtube" -> "accounts.google.com".equals(authority);
+            default -> false;
+        };
+    }
     @Override protected void onResume() {
         super.onResume();
         if (api == null) api = StorySettings.api(this);
         if (returningFromLogin) { returningFromLogin = false; refreshAccounts(); }
+        if (!settingsPage && eventId != null && !openingUploadStarted && !chosen.isEmpty() && api != null) {
+            openingUploadStarted = true;
+            if (uploaded.size() < chosen.size()) upload();
+            else status.setText("本组素材已同步到华为云。");
+        }
     }
+    private void openSettings() { startActivity(new Intent(this, CloudActivity.class).putExtra("settings", true)); }
     private void askUpload() {
         if (!connected()) return;
         if (chosen.isEmpty()) { status.setText("请返回首页，先选择照片或视频。"); return; }
@@ -395,17 +456,88 @@ public final class CloudActivity extends Activity {
     private void upload() {
         perform("正在上传素材…", () -> {
             int failed = 0;
+            String reason = "";
             for (Uri uri : chosen) {
                 if (uploaded.containsKey(uri)) continue;
-                try { uploaded.put(uri, api.upload(getApplicationContext(), uri)); }
-                catch (Exception error) { failed++; }
+                if (Thread.currentThread().isInterrupted()) break;
+                try { uploaded.put(uri, AutoAlbum.uploadOnce(getApplicationContext(), api, eventId, uri)); }
+                catch (StoryApi.HttpFailure error) { failed++; reason = error.getMessage(); }
+                catch (Exception error) { failed++; reason = "请检查手机网络和华为云连接。"; break; }
             }
-            return new JSONObject().put("size", uploaded.size()).put("failed", failed);
+            return new JSONObject().put("size", uploaded.size()).put("failed", failed).put("reason", reason);
         }, result -> {
             inventory.setText("已上传 " + result.getInt("size") + " / " + chosen.size() + " 项。");
-            status.setText(result.getInt("failed") == 0 ? "素材上传完成。" :
-                "有 " + result.getInt("failed") + " 项上传失败，可以再次上传以重试失败项。");
+            status.setText(result.getInt("failed") == 0 ? "本组素材已同步到华为云。" :
+                "同步未完成。" + result.optString("reason") + "可点「上传本次素材」重试。");
         });
+    }
+    private String autoJobKey(int platform) {
+        return jobKey() + ":auto:" + IDS[platform];
+    }
+
+    private void confirmAutoPublish() {
+        if (!connected() || busy) return;
+        if (eventId == null || chosen.isEmpty()) { status.setText("请先从首页打开相册分组。"); return; }
+        int platform = target.getSelectedItemPosition();
+        int scope = visibility.getSelectedItemPosition();
+        int viewers = audience.getSelectedItemPosition();
+        if (platform == 2 && viewers == 0) { status.setText("请先选择 YouTube 的受众。"); return; }
+        String details = platform == 2 ? "\n" + visibility.getSelectedItem() + " · " + audience.getSelectedItem() : "";
+        new AlertDialog.Builder(this).setTitle("上传并自动发布到 " + NAMES[platform])
+            .setMessage("所选素材会上传到华为云。GPT 会读取去除拍摄元数据的照片副本，并生成文案。成功后会直接发布到该账号。" + details)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("授权并开始", (d, w) -> perform("正在上传并提交自动发布…",
+                () -> submitAutoPublish(platform, scope, viewers), this::showAutoStatus)).show();
+    }
+
+    private JSONObject submitAutoPublish(int platform, int scope, int viewers) throws Exception {
+        var settings = StorySettings.get(this);
+        String preference = autoJobKey(platform);
+        String job = settings.getString(preference, "");
+        if (!job.isEmpty()) {
+            JSONObject existing;
+            try { existing = api.get("/auto-publish/" + job); }
+            catch (StoryApi.HttpFailure error) {
+                if (error.status != 404) throw error;
+                existing = null;
+            }
+            if (existing != null) {
+                if (!"failed".equals(existing.optString("status"))) return existing;
+                job = "";
+            }
+        }
+        if (!api.get("/auto-publish").optBoolean("gptConfigured")) throw new java.io.IOException("素材库尚未配置 GPT。");
+        for (Uri uri : chosen) {
+            if (!uploaded.containsKey(uri))
+                uploaded.put(uri, AutoAlbum.uploadOnce(getApplicationContext(), api, eventId, uri));
+        }
+        JSONArray media = new JSONArray();
+        for (Uri uri : chosen) media.put(uploaded.get(uri).getString("id"));
+        if (job.isEmpty()) job = java.util.UUID.randomUUID().toString();
+        if (!settings.edit().putString(preference, job).commit()) throw new java.io.IOException("无法保存发布任务编号。");
+        JSONObject input = new JSONObject().put("id", job).put("mediaIds", media).put("platform", IDS[platform])
+            .put("confirm", true);
+        if (platform == 2) input.put("privacy", PRIVACY[scope]).put("madeForKids", viewers == 2);
+        return api.post("/auto-publish", input);
+    }
+
+    private void checkAutoPublish() {
+        if (!connected() || busy) return;
+        String job = StorySettings.get(this).getString(autoJobKey(target.getSelectedItemPosition()), "");
+        if (job.isEmpty()) { status.setText("这个平台还没有自动发布任务。"); return; }
+        perform("正在查询自动发布…", () -> api.get("/auto-publish/" + job), this::showAutoStatus);
+    }
+
+    private void showAutoStatus(JSONObject result) {
+        String current = result.optString("status");
+        status.setText(switch (current) {
+            case "published" -> "已发布，平台编号：" + result.optString("publishedId");
+            case "needs_check" -> "发布结果待确认。请到平台核对。";
+            case "failed" -> result.optString("error", "自动发布任务失败。");
+            case "running" -> "文案已生成，正在发布。";
+            default -> "任务已提交，可稍后查看自动发布进度。";
+        });
+        status.requestFocus();
     }
     private void askVision() {
         if (!connected() || busy) return;
@@ -548,6 +680,7 @@ public final class CloudActivity extends Activity {
         return StoryUi.button(this, title, false, action);
     }
     @Override protected void onDestroy() {
+        updateTasks.shutdownNow();
         tasks.shutdownNow();
         super.onDestroy();
     }
